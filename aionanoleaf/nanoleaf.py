@@ -216,7 +216,10 @@ class Nanoleaf:
 
     @property
     def _api_url(self) -> str:
-        return f"http://{self.host}:{self.port}/api/v1"
+        host_formatted = self.host
+        if ':' in self.host and not self.host.startswith('['):
+            host_formatted = f'[{self.host}]'
+        return f"http://{host_formatted}:{self.port}/api/v1"
 
     async def _request(
         self, method: str, path: str, data: dict | None = None

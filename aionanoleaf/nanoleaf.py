@@ -18,6 +18,7 @@
 """Nanoleaf."""
 from __future__ import annotations
 
+import re
 import asyncio
 import json
 import logging
@@ -55,6 +56,24 @@ from .typing import InfoData
 _LOGGER = logging.getLogger(__name__)
 
 
+def _format_host_for_url(host: str) -> str:
+    """Return host formatted for http URLs; wrap bare IPv6 literals in [].
+
+    Examples:
+      "192.168.1.5" -> "192.168.1.5"
+      "fe80::1"     -> "[fe80::1]"
+      "[fe80::1]"   -> "[fe80::1]"
+      "example.com" -> "example.com"
+    """
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h
+    # very loose IPv6 literal check: hex + colons only
+    if ":" in h and re.fullmatch(r"[0-9A-Fa-f:]+", h):
+        return f"[{h}]"
+    return h
+
+
 class Nanoleaf:
     """Nanoleaf device."""
 
@@ -73,7 +92,8 @@ class Nanoleaf:
         self._host = host
         self._auth_token = auth_token
         self._port = port
-        self._retries = 3
+        # honour the retries argument rather than always forcing three attempts
+        self._retries = retries
 
     @property
     def host(self) -> str:
@@ -216,7 +236,7 @@ class Nanoleaf:
 
     @property
     def _api_url(self) -> str:
-        return f"http://{self.host}:{self.port}/api/v1"
+        return f"http://{_format_host_for_url(self.host)}:{self.port}/api/v1"
 
     async def _request(
         self, method: str, path: str, data: dict | None = None
@@ -254,6 +274,41 @@ class Nanoleaf:
             raise InvalidToken
         resp.raise_for_status()
         return resp
+
+    async def _get_json(self, path: str) -> Any:
+        """GET ``path`` (relative to the auth root) and return parsed JSON.
+
+        ``path`` may be given with or without a leading slash, e.g.
+        ``"/effects/select"`` or ``"panelLayout/layout"``. This is the
+        transport used by the helper clients (:class:`~aionanoleaf.effects.
+        EffectsClient`, :class:`~aionanoleaf.layout.LayoutClient` and
+        :class:`~aionanoleaf.rhythm.RhythmClient`).
+        """
+        resp = await self._request("get", path.lstrip("/"))
+        return await resp.json(content_type=None)
+
+    async def _put_json(self, path: str, body: dict | None = None) -> Any:
+        """PUT ``body`` as JSON to ``path``; return parsed JSON if any.
+
+        Many Nanoleaf write endpoints answer with ``204 No Content`` (or an
+        empty body), in which case ``None`` is returned.
+        """
+        resp = await self._request("put", path.lstrip("/"), body)
+        if resp.status == 204 or resp.content_length == 0:
+            return None
+        try:
+            return await resp.json(content_type=None)
+        except ValueError:  # empty or non-JSON body
+            return None
+
+    async def write_effect(self, write_dict: dict) -> None:
+        """Write (and optionally select) an effect via ``PUT /effects``.
+
+        ``write_dict`` is the inner ``write`` command payload, e.g. the
+        ``{"command": "display", "animType": "static", ...}`` dict built by
+        :class:`~aionanoleaf.digital_twin.DigitalTwin`.
+        """
+        await self._put_json("effects", {"write": dict(write_dict)})
 
     async def authorize(self) -> None:
         """
@@ -305,7 +360,12 @@ class Nanoleaf:
         self._color_mode = data["state"]["colorMode"]
         self._effects_list = data["effects"]["effectsList"]
         self._effect = data["effects"]["select"]
-        self._panels = {Panel(panel) for panel in data["panelLayout"]["layout"]["positionData"]}
+        # Panel devices report a layout; tolerate devices/firmware that omit it.
+        try:
+            position_data = data["panelLayout"]["layout"]["positionData"]
+        except (KeyError, TypeError):
+            position_data = []
+        self._panels = {Panel(panel) for panel in position_data}
 
     async def set_state(
         self,
